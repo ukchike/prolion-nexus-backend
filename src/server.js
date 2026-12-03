@@ -8,7 +8,7 @@ const teamRouter = require('./routes/team')
 const invoicesRouter = require('./routes/invoices')
 const billingRouter = require('./routes/billing')
 const { generalLimiter } = require('./middleware/rateLimiters')
-const { getProvider } = require('./lib/aiProvider')
+const { getProvider, probeProvider } = require('./lib/aiProvider')
 const { isEmailConfigured } = require('./lib/emailProvider')
 
 const app = express()
@@ -67,7 +67,7 @@ app.use(express.json({ limit: '5mb' }))
 // missing env vars proactively — without this, a deployment missing
 // SUPABASE_URL or an AI provider key still passes health checks and looks
 // "up" while every real endpoint 500s on first use.
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
   const supabaseConfigured = !!(
     (process.env.SUPABASE_URL || process.env.SUPABASE_PROJECT_ID) && process.env.SUPABASE_ANON_KEY
   )
@@ -81,9 +81,15 @@ app.get('/health', (req, res) => {
     // AI_PROVIDER set to an unrecognised value — surfaced via aiProviderName: null below.
   }
 
+  // ?deep=1 adds one real AI round trip (cached 10 min — see
+  // probeProvider), the only way to tell a working key from one that is
+  // set but revoked, out of credit, or pointed at a retired model.
+  const aiProbe = req.query.deep === '1' ? await probeProvider() : undefined
+
   res.json({
     status: 'ok',
     service: 'nexus-backend',
+    ...(aiProbe ? { aiProbe } : {}),
     timestamp: new Date().toISOString(),
     config: {
       supabase: supabaseConfigured,
