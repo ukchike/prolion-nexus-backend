@@ -52,14 +52,14 @@ function from(table) {
 }
 const admin = {
   from, rpc: async () => ({ data: null, error: null }),
-  auth: { admin: { createUser: async ({ email }) => ({ data: { user: { id: `u-${email}` } }, error: null }) } },
+  auth: { admin: { createUser: async ({ email }) => (email === 'has@account.ng' ? { data: null, error: { message: 'already registered' } } : { data: { user: { id: `u-${email}` } }, error: null }), listUsers: async () => ({ data: { users: [{ id: 'existing', email: 'has@account.ng' }] }, error: null }) } },
 }
 const stub = (path, exports) => { const id = require.resolve(path); require.cache[id] = { id, filename: id, loaded: true, exports } }
 stub('../src/lib/supabaseAdmin', { getAdminClient: () => admin })
 const realAuth = require('../src/middleware/requireAuth')
 stub('../src/middleware/requireAuth', { ...realAuth, requireAuth: (req, res, next) => { req.user = { id: req.headers['x-user'], email: 'x@y.z' }; next() } })
 const email = require('../src/lib/emailProvider')
-stub('../src/lib/emailProvider', { ...email, sendEmail: async (m) => { sent.push(m); return { id: 'e' } } })
+stub('../src/lib/emailProvider', { ...email, sendEmail: async (m) => { sent.push(m); return { id: 'e' } }, isEmailConfigured: () => true })
 
 const app = express()
 app.use('/api/billing/webhook', express.raw({ type: 'application/json' }))
@@ -85,6 +85,13 @@ const server = http.createServer(app).listen(0, async () => {
     assert.equal(r.status, 201)
     const row = DB.company_members.at(-1)
     assert.equal(row.company_id, 'B'); assert.deepEqual(row.permissions, { 'sales.invoices': 'edit' }); assert.equal(row.role, 'staff')
+  })
+  await check('an invited person is pending, with no access, until they accept', async () => {
+    const r = await call('POST', '/api/team/invite', 'owner', { email: 'has@account.ng', name: 'Has Account', permissions: { 'sales.invoices': 'edit' } })
+    assert.equal(r.status, 201); assert.equal(r.body.password, null); assert.equal(r.body.existingAccount, true); assert.equal(r.body.emailed, true)
+    assert.equal(sent.at(-1).to, 'has@account.ng'); sent.length = 0
+    for (const m of DB.company_members.slice(-2)) assert.equal(m.status, 'invited')
+    assert.equal((await call('POST', '/api/team/invite', 'existing', { email: 'z@z.ng', name: 'Z' })).status, 404)
   })
   await check('a teammate cannot invite', async () => assert.equal((await call('POST', '/api/team/invite', 'viewer', { email: 'a@b.ng', name: 'A' })).status, 403))
   const mail = { to: 'c@d.ng', subject: 'Invoice', message: 'Hi', pdfBase64: PDF, fileName: '../../evil\r\n.exe' }

@@ -15,6 +15,7 @@ const { getAdminClient } = require('../lib/supabaseAdmin')
 const { generatePassword } = require('../lib/generatedPassword')
 const { getOwnMembership } = require('../lib/membership')
 const { teamWriteLimiter } = require('../middleware/rateLimiters')
+const { sendEmail, isEmailConfigured } = require('../lib/emailProvider')
 
 const router = express.Router()
 
@@ -82,6 +83,38 @@ function cleanPermissions(input) {
   return out
 }
 
+const escapeHtml = (v) => String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+
+/**
+ * Tells someone who already uses PRIXUM that an invite is waiting. A new
+ * person needs no email: the owner hands them their password directly.
+ *
+ * Best effort. The invite is on their screen at their next sign-in either
+ * way, so a mail failure must not fail the invite.
+ */
+async function emailInvite(supabaseAdmin, companyId, to) {
+  if (!isEmailConfigured()) return false
+  try {
+    const { data: company } = await supabaseAdmin
+      .from('company_profiles').select('legal_name').eq('id', companyId).maybeSingle()
+    const name = (company?.legal_name || 'A company').replace(/[\r\n]+/g, ' ').slice(0, 120)
+    const url = (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '')
+    const link = url ? `${url}/dashboard` : ''
+    await sendEmail({
+      to,
+      subject: `${name} invited you to their books on PRIXUM`,
+      html: `<p>${escapeHtml(name)} has invited you to work on their books in PRIXUM.</p>`
+        + `<p>Nothing is shared until you accept. ${link ? `<a href="${escapeHtml(link)}">Sign in</a>` : 'Sign in'} with your usual password to accept or decline.</p>`
+        + '<p>If you were not expecting this, you can decline it or ignore this email.</p>',
+      text: `${name} has invited you to work on their books in PRIXUM.\n\nNothing is shared until you accept. Sign in with your usual password to accept or decline${link ? `: ${link}` : '.'}\n\nIf you were not expecting this, you can decline it or ignore this email.`,
+    })
+    return true
+  } catch (err) {
+    console.error('Invite email failed:', err.message)
+    return false
+  }
+}
+
 router.get('/team', requireAuth, async (req, res) => {
   try {
     const supabaseAdmin = getAdminClient()
@@ -92,7 +125,7 @@ router.get('/team', requireAuth, async (req, res) => {
 
     const { data: members, error: membersError } = await supabaseAdmin
       .from('company_members')
-      .select('id, user_id, role, status, invited_email, created_at')
+      .select('id, user_id, role, status, invited_email, invited_name, created_at')
       .eq('company_id', membership.company_id)
       .order('created_at', { ascending: true })
     if (membersError) throw membersError
@@ -111,7 +144,7 @@ router.get('/team', requireAuth, async (req, res) => {
       status: m.status,
       isSelf: m.user_id === req.user.id,
       email: profileById.get(m.user_id)?.email || m.invited_email || null,
-      name: profileById.get(m.user_id)?.full_name || null,
+      name: profileById.get(m.user_id)?.full_name || m.invited_name || null,
       createdAt: m.created_at,
     }))
 
@@ -159,7 +192,6 @@ router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
         .from('company_members')
         .select('id', { count: 'exact', head: true })
         .eq('company_id', membership.company_id)
-        .eq('status', 'active')
       if (countError) throw countError
       if ((count || 0) >= seatLimit) {
         return res.status(402).json({
@@ -176,7 +208,7 @@ router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
       .eq('invited_email', normalizedEmail)
       .maybeSingle()
     if (existingInvite) {
-      return res.status(409).json({ error: 'That email has already been invited to this company.' })
+      return res.status(409).json({ error: 'That email is already in this company, or has an invite waiting.' })
     }
 
     // The account is created here with a password the owner hands over,
@@ -207,8 +239,7 @@ router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
     let invitedUser = created?.user
     if (createError) {
       // Already registered: they have their own password already, so a new
-      // one is neither needed nor ours to set. Attach them to the company
-      // and say so, rather than resetting a password they are still using.
+      // one is neither needed nor ours to set.
       const existing = await findUserByEmail(supabaseAdmin, normalizedEmail)
       if (!existing) {
         return res.status(400).json({ error: createError.message || 'Failed to create the account.' })
@@ -224,16 +255,17 @@ router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
         company_id: membership.company_id,
         user_id: invitedUser.id,
         role: 'staff',
-        // Active immediately: there is no link to click, so there is nothing
-        // to wait for. They can sign in with the password the owner gives
-        // them and will be made to replace it.
-        status: 'active',
+        // Pending until they accept it themselves, in the app, with
+        // respond_to_company_invite() (migration 064). Every access rule
+        // requires 'active', so until then this row grants nothing.
+        status: 'invited',
         invited_email: normalizedEmail,
+        invited_name: fullName,
         permissions: cleanPermissions(req.body?.permissions),
       })
     if (memberError) {
       if (memberError.code === '23505') {
-        return res.status(409).json({ error: 'That person is already a member of this company.' })
+        return res.status(409).json({ error: 'That person is already in this company, or has an invite waiting.' })
       }
       throw memberError
     }
@@ -247,6 +279,7 @@ router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
       name: fullName,
       password: isNewAccount ? password : null,
       existingAccount: !isNewAccount,
+      emailed: isNewAccount ? false : await emailInvite(supabaseAdmin, membership.company_id, normalizedEmail),
     })
   } catch (err) {
     console.error('Team invite error:', err)
