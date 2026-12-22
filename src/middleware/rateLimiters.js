@@ -13,6 +13,9 @@ const generalLimiter = rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
+  // Paystack's servers share a few addresses; its webhook is authenticated by
+  // signature and must never be turned away for arriving in a burst.
+  skip: (req) => req.originalUrl.startsWith('/api/billing/webhook'),
   message: { error: 'Too many requests. Please wait a few minutes and try again.' },
 })
 
@@ -80,4 +83,35 @@ const billingWriteLimiter = rateLimit({
   message: { error: 'Too many billing requests. Please wait a few minutes and try again.' },
 })
 
-module.exports = { generalLimiter, categoriseLimiter, parseLimiter, assistantLimiter, billingWriteLimiter }
+// Creates accounts and hands back a password: rare by nature.
+const teamWriteLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: byUserOrIp,
+  message: { error: 'Too many team changes. Please try again in an hour.' },
+})
+
+// Sends mail from PRIXUM's own domain, so its volume protects that domain's
+// reputation for every other customer.
+const emailLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: byUserOrIp,
+  message: { error: 'Too many emails sent. Please try again in an hour.' },
+})
+
+// /health?deep=1 makes a paid AI call and needs no sign-in.
+const deepHealthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.query.deep !== '1',
+  message: { error: 'Too many deep health checks.' },
+})
+
+module.exports = { teamWriteLimiter, emailLimiter, deepHealthLimiter, generalLimiter, categoriseLimiter, parseLimiter, assistantLimiter, billingWriteLimiter }

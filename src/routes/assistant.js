@@ -30,11 +30,9 @@ router.post('/assistant/query', requireAuth, assistantLimiter, async (req, res) 
     // Optional for backward compatibility — see the same note in
     // categorise.js. Checked after validation so a malformed question
     // never costs a credit.
-    const companyId = typeof req.body.companyId === 'string' ? req.body.companyId : null
-    if (companyId) {
-      await assertCompanyMembership(req.user.id, companyId)
-      await consumeAiCredits({ companyId, userId: req.user.id, feature: 'assistant', amount: 1 })
-    }
+    const companyId = typeof req.body?.companyId === 'string' ? req.body.companyId : null
+    await assertCompanyMembership(req.user.id, companyId)
+    await consumeAiCredits({ companyId, userId: req.user.id, feature: 'assistant', amount: 1 })
 
     const answer = await askAssistant(validation.data, provider.call)
     return res.json({ answer, provider: provider.name })
@@ -43,7 +41,7 @@ router.post('/assistant/query', requireAuth, assistantLimiter, async (req, res) 
       return res.status(err.status).json({ error: err.message, upgradeMetric: err.upgradeMetric })
     }
     console.error('Assistant error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to get an answer from the assistant.' })
+    return res.status(500).json({ error: 'Failed to get an answer from the assistant. Please try again.' })
   }
 })
 

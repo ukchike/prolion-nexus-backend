@@ -79,10 +79,8 @@ router.post('/parse-statement', requireAuth, parseLimiter, upload.single('file')
     // 10MB PDF just to be told at save time that the month's quota was
     // already spent.
     const companyId = typeof req.body.companyId === 'string' ? req.body.companyId : null
-    if (companyId) {
-      await assertCompanyMembership(req.user.id, companyId)
-      await assertStatementUploadAllowed(companyId)
-    }
+    await assertCompanyMembership(req.user.id, companyId, { resource: 'banking.statements', level: 'edit' })
+    await assertStatementUploadAllowed(companyId)
 
     const result = await parseStatement({ buffer: req.file.buffer, fileType, bankCode })
 

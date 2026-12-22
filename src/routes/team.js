@@ -13,8 +13,12 @@ const express = require('express')
 const { requireAuth } = require('../middleware/requireAuth')
 const { getAdminClient } = require('../lib/supabaseAdmin')
 const { generatePassword } = require('../lib/generatedPassword')
+const { getOwnMembership } = require('../lib/membership')
+const { teamWriteLimiter } = require('../middleware/rateLimiters')
 
 const router = express.Router()
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 /**
  * Finds an auth user by email address.
@@ -114,11 +118,11 @@ router.get('/team', requireAuth, async (req, res) => {
     return res.json({ members: result, yourRole: membership.role })
   } catch (err) {
     console.error('Team list error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to load team members.' })
+    return res.status(500).json({ error: 'Failed to load team members.' })
   }
 })
 
-router.post('/team/invite', requireAuth, async (req, res) => {
+router.post('/team/invite', requireAuth, teamWriteLimiter, async (req, res) => {
   try {
     const { email, name } = req.body
     if (!email || typeof email !== 'string' || !EMAIL_RE.test(email)) {
@@ -246,11 +250,11 @@ router.post('/team/invite', requireAuth, async (req, res) => {
     })
   } catch (err) {
     console.error('Team invite error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to invite teammate.' })
+    return res.status(500).json({ error: 'Failed to invite teammate.' })
   }
 })
 
-router.delete('/team/:memberId', requireAuth, async (req, res) => {
+router.delete('/team/:memberId', requireAuth, teamWriteLimiter, async (req, res) => {
   try {
     const supabaseAdmin = getAdminClient()
     const membership = await getOwnMembership(supabaseAdmin, req.user.id)
@@ -282,7 +286,7 @@ router.delete('/team/:memberId', requireAuth, async (req, res) => {
     return res.status(204).send()
   } catch (err) {
     console.error('Team remove error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to remove teammate.' })
+    return res.status(500).json({ error: 'Failed to remove teammate.' })
   }
 })
 

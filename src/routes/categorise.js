@@ -22,7 +22,7 @@ router.post('/categorise-transactions', requireAuth, categoriseLimiter, async (r
       })
     }
 
-    const { transactions, bankName, extraRules, companyId } = req.body
+    const { transactions, bankName, extraRules, companyId } = req.body || {}
 
     if (!Array.isArray(transactions) || transactions.length === 0) {
       return res.status(400).json({ error: 'Request body must include a non-empty "transactions" array.' })
@@ -64,10 +64,8 @@ router.post('/categorise-transactions', requireAuth, categoriseLimiter, async (r
     // — but without it, this AI call runs uncounted against no company's
     // allowance, so a real client always sends it. Checked only after
     // every input-validation branch above, so a 400 never costs a credit.
-    if (typeof companyId === 'string') {
-      await assertCompanyMembership(req.user.id, companyId)
-      await consumeAiCredits({ companyId, userId: req.user.id, feature: 'categorisation', amount: 1 })
-    }
+    await assertCompanyMembership(req.user.id, companyId, { resource: 'banking.transactions', level: 'edit' })
+    await consumeAiCredits({ companyId, userId: req.user.id, feature: 'categorisation', amount: 1 })
 
     const result = await categoriseTransactions(transactions, provider.call, { bankName, extraRules })
     return res.json({ ...result, provider: provider.name })
@@ -76,7 +74,7 @@ router.post('/categorise-transactions', requireAuth, categoriseLimiter, async (r
       return res.status(err.status).json({ error: err.message, upgradeMetric: err.upgradeMetric })
     }
     console.error('Categorisation error:', err)
-    return res.status(500).json({ error: err.message || 'Failed to categorise transactions.' })
+    return res.status(500).json({ error: 'Failed to categorise transactions. Please try again.' })
   }
 })
 

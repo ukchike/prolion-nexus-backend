@@ -7,7 +7,7 @@ const assistantRouter = require('./routes/assistant')
 const teamRouter = require('./routes/team')
 const invoicesRouter = require('./routes/invoices')
 const billingRouter = require('./routes/billing')
-const { generalLimiter } = require('./middleware/rateLimiters')
+const { generalLimiter, deepHealthLimiter } = require('./middleware/rateLimiters')
 const { getProvider, probeProvider } = require('./lib/aiProvider')
 const { isEmailConfigured } = require('./lib/emailProvider')
 
@@ -20,10 +20,24 @@ const PORT = process.env.PORT || 4000
 // (the platform's own edge, not arbitrary client-supplied headers) is
 // the standard-practice setting for this deployment shape.
 app.set('trust proxy', 1)
+app.disable('x-powered-by')
+
+// An API that only ever returns JSON: nothing here should be framed, sniffed
+// into another type, cached by a shared proxy, or allowed to load anything.
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+    'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+    'Cache-Control': 'no-store',
+  })
+  next()
+})
 
 const rawAllowedOrigins = [
-  'http://localhost:5173',
-  'http://localhost:5174',
+  ...(process.env.NODE_ENV === 'production' ? [] : ['http://localhost:5173', 'http://localhost:5174']),
   process.env.FRONTEND_URL,
 ].filter(Boolean)
 
@@ -67,7 +81,7 @@ app.use(express.json({ limit: '5mb' }))
 // missing env vars proactively — without this, a deployment missing
 // SUPABASE_URL or an AI provider key still passes health checks and looks
 // "up" while every real endpoint 500s on first use.
-app.get('/health', async (req, res) => {
+app.get('/health', deepHealthLimiter, async (req, res) => {
   const supabaseConfigured = !!(
     (process.env.SUPABASE_URL || process.env.SUPABASE_PROJECT_ID) && process.env.SUPABASE_ANON_KEY
   )
