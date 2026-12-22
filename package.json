@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node test/parser.test.js && node test/categorise.test.js && node test/narrationCleaner.test.js && node test/requireAuth.test.js && node test/assistant.test.js && node test/fileSignature.test.js && node test/emailProvider.test.js && node test/billing.test.js",
+    "test": "node test/parser.test.js && node test/categorise.test.js && node test/narrationCleaner.test.js && node test/requireAuth.test.js && node test/assistant.test.js && node test/fileSignature.test.js && node test/emailProvider.test.js && node test/billing.test.js && node test/security.test.js",
     "test:narration": "node test/narrationCleaner.test.js"
   },
   "license": "ISC",
@@ -21,7 +21,7 @@
     "multer": "^2.2.0",
     "papaparse": "^5.5.4",
     "pdf-parse": "^2.4.5",
-    "zod": "^3.22.4"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "nodemon": "^3.1.14",
@@ -29,5 +29,11 @@
   },
   "engines": {
     "node": ">=22 <23"
+  },
+  "overrides": {
+    "exceljs": {
+      "unzipper": "^0.12.5",
+      "uuid": "^11.1.1"
+    }
   }
 }

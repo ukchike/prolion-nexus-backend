@@ -16,6 +16,7 @@ const { billingWriteLimiter } = require('../middleware/rateLimiters')
 const { getAdminClient } = require('../lib/supabaseAdmin')
 const { getPaymentProvider } = require('../lib/paymentProvider')
 const { PLANS, PUBLIC_PLAN_ORDER, VAT_RATE, amountInKoboWithVat } = require('../lib/entitlements')
+const { hasPermission } = require('../lib/membership')
 const { assertCompanyMembership, getEntitlementSnapshot, EntitlementError } = require('../lib/entitlementService')
 
 const router = express.Router()
@@ -48,13 +49,14 @@ router.get('/billing/plans', (req, res) => {
 router.get('/billing/subscription', requireAuth, async (req, res) => {
   try {
     const companyId = req.query.companyId
-    await assertCompanyMembership(req.user.id, companyId)
+    const membership = await assertCompanyMembership(req.user.id, companyId)
     const supabaseAdmin = getAdminClient()
 
     const { data: owner } = await supabaseAdmin.rpc('company_owner', { p_company: companyId })
     const { data: subscription } = await supabaseAdmin
       .from('plan_subscriptions')
-      .select('*')
+      // Never the Paystack customer, authorisation or subscription codes.
+      .select('plan_key, pending_plan_key, billing_cycle, status, current_period_start, current_period_end, cancel_at_period_end')
       .eq('owner_user_id', owner)
       .maybeSingle()
 
@@ -72,12 +74,14 @@ router.get('/billing/subscription', requireAuth, async (req, res) => {
       subscription: subscription || null,
       plan: snapshot.plan,
       usage: snapshot.usage,
-      transactions: transactions || [],
+      // Every member needs the plan and its limits; what was paid is for the
+      // owner and anyone they gave the Plan setting to.
+      transactions: hasPermission(membership, 'settings.plan') ? transactions || [] : [],
     })
   } catch (err) {
     if (err instanceof EntitlementError) return res.status(err.status).json({ error: err.message })
     console.error('Billing subscription error:', err)
-    res.status(500).json({ error: err.message || 'Could not load subscription.' })
+    res.status(500).json({ error: 'Could not load subscription.' })
   }
 })
 
@@ -123,7 +127,7 @@ router.post('/billing/checkout', requireAuth, billingWriteLimiter, async (req, r
   } catch (err) {
     if (err instanceof EntitlementError) return res.status(err.status).json({ error: err.message })
     console.error('Checkout error:', err)
-    res.status(500).json({ error: err.message || 'Could not start checkout.' })
+    res.status(500).json({ error: 'Could not start checkout. Please try again.' })
   }
 })
 
@@ -157,11 +161,11 @@ router.get('/billing/verify', requireAuth, async (req, res) => {
     if (data.status !== 'success') {
       return res.json({ verified: false, status: data.status })
     }
-    await applySuccessfulPayment({ reference, providerData: data })
-    res.json({ verified: true })
+    const applied = await applySuccessfulPayment({ reference, providerData: data })
+    res.json(applied ? { verified: true } : { verified: false, status: 'amount_mismatch' })
   } catch (err) {
     console.error('Verify error:', err)
-    res.status(500).json({ error: err.message || 'Could not verify payment.' })
+    res.status(500).json({ error: 'Could not verify payment. Please try again.' })
   }
 })
 
@@ -188,10 +192,12 @@ router.post('/billing/webhook', async (req, res) => {
       .from('billing_events')
       .insert({ provider: 'paystack', event_type: event.event, event_id: eventId, payload: event })
     if (insertErr) {
-      if (insertErr.code === '23505') {
-        return res.status(200).json({ received: true, duplicate: true })
-      }
-      throw insertErr
+      if (insertErr.code !== '23505') throw insertErr
+      // Seen before. Done only if it was also PROCESSED - otherwise this is
+      // Paystack retrying an event that failed half-way, and it must run.
+      const { data: seen } = await supabaseAdmin.from('billing_events')
+        .select('processed_at').eq('provider', 'paystack').eq('event_id', eventId).maybeSingle()
+      if (seen?.processed_at) return res.status(200).json({ received: true, duplicate: true })
     }
 
     if (event.event === 'charge.success') {
@@ -212,12 +218,18 @@ router.post('/billing/webhook', async (req, res) => {
     res.status(200).json({ received: true })
   } catch (err) {
     console.error('Webhook processing error:', err)
-    // 200 even on an internal error we've already logged — Paystack will
-    // retry a non-2xx response, and a retry storm on a bug in OUR code is
-    // worse than losing one event we can reconcile manually via /verify.
-    res.status(200).json({ received: true, error: 'processing_error' })
+    // Non-2xx so Paystack sends it again. Applying a payment twice is a no-op
+    // (applySuccessfulPayment checks), but acknowledging one we failed to
+    // apply would leave a customer charged and not upgraded.
+    res.status(500).json({ error: 'processing_error' })
   }
 })
+
+/** The amount (kobo) and currency charged are those the checkout was made for. */
+function paymentMatches(txn, providerData) {
+  return Number(providerData?.amount) === Math.round(Number(txn.amount) * 100)
+    && String(providerData?.currency || '').toUpperCase() === String(txn.currency || 'NGN').toUpperCase()
+}
 
 /** Shared by both the webhook and the manual /verify fallback. */
 async function applySuccessfulPayment({ reference, providerData }) {
@@ -230,13 +242,18 @@ async function applySuccessfulPayment({ reference, providerData }) {
 
   if (!txn) {
     console.error(`[billing] No local billing_transactions row for reference ${reference} — cannot attribute this payment to an owner.`)
-    return
+    return false
   }
-  if (txn.status === 'success') return // already applied
+  if (txn.status === 'success') return true // already applied
 
-  await supabaseAdmin.from('billing_transactions')
-    .update({ status: 'success', paid_at: new Date().toISOString(), raw: providerData })
-    .eq('id', txn.id)
+  // What was actually paid must be what this plan costs, in the currency it
+  // was priced in. A signature proves the event is Paystack's, not that the
+  // charge was for the right amount.
+  if (!paymentMatches(txn, providerData)) {
+    console.error(`[billing] Payment ${reference} does not match its checkout: expected ${txn.amount} ${txn.currency}, got ${Number(providerData?.amount) / 100} ${providerData?.currency}. Plan NOT activated.`)
+    await supabaseAdmin.from('billing_transactions').update({ status: 'failed', raw: providerData }).eq('id', txn.id)
+    return false
+  }
 
   const plan = PLANS[txn.plan_key]
   const periodLength = txn.billing_cycle === 'annual' ? { years: 1 } : { months: 1 }
@@ -245,7 +262,7 @@ async function applySuccessfulPayment({ reference, providerData }) {
   if (periodLength.years) periodEnd.setFullYear(periodEnd.getFullYear() + periodLength.years)
   else periodEnd.setMonth(periodEnd.getMonth() + periodLength.months)
 
-  await supabaseAdmin.from('plan_subscriptions').upsert({
+  const { error: subscriptionError } = await supabaseAdmin.from('plan_subscriptions').upsert({
     owner_user_id: txn.owner_user_id,
     plan_key: txn.plan_key,
     pending_plan_key: null,
@@ -258,8 +275,17 @@ async function applySuccessfulPayment({ reference, providerData }) {
     paystack_authorization_code: providerData?.authorization?.authorization_code || undefined,
     updated_at: now.toISOString(),
   }, { onConflict: 'owner_user_id' })
+  if (subscriptionError) throw subscriptionError
+
+  // Marked paid only once the plan is really active: the other order would
+  // take the money, fail to upgrade, and then treat every retry as done.
+  const { error: txnError } = await supabaseAdmin.from('billing_transactions')
+    .update({ status: 'success', paid_at: now.toISOString(), raw: providerData })
+    .eq('id', txn.id)
+  if (txnError) throw txnError
 
   console.log(`[billing] Activated ${plan?.name || txn.plan_key} for owner ${txn.owner_user_id} (ref ${reference})`)
+  return true
 }
 
 // ── Downgrade (scheduled for next renewal) or clear a pending downgrade. Upgrades go through /checkout instead — see isDowngrade(). ──
@@ -331,11 +357,11 @@ router.post('/billing/change-plan', requireAuth, billingWriteLimiter, async (req
     res.json({ scheduled: true, effectiveAt: subscription.current_period_end })
   } catch (err) {
     console.error('Change-plan error:', err)
-    res.status(500).json({ error: err.message || 'Could not change plan.' })
+    res.status(500).json({ error: 'Could not change plan. Please try again.' })
   }
 })
 
-router.post('/billing/cancel', requireAuth, async (req, res) => {
+router.post('/billing/cancel', requireAuth, billingWriteLimiter, async (req, res) => {
   try {
     const supabaseAdmin = getAdminClient()
     const { data: subscription } = await supabaseAdmin
@@ -360,8 +386,9 @@ router.post('/billing/cancel', requireAuth, async (req, res) => {
     res.json({ cancelled: true, accessUntil: subscription.current_period_end })
   } catch (err) {
     console.error('Cancel error:', err)
-    res.status(500).json({ error: err.message || 'Could not cancel subscription.' })
+    res.status(500).json({ error: 'Could not cancel subscription. Please try again.' })
   }
 })
 
 module.exports = router
+module.exports.paymentMatches = paymentMatches

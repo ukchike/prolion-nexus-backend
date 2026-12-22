@@ -63,6 +63,23 @@ async function verifyToken(token, attempt = 1) {
   }
 }
 
+/**
+ * True when the account has two-factor turned on but this session has only
+ * passed the password. Supabase issues a valid token at that point, so without
+ * this a stolen password alone would reach every route. The payload is read
+ * only AFTER getUser() has verified the token's signature.
+ */
+function needsSecondFactor(user, token) {
+  const enrolled = (user?.factors || []).some((f) => f.status === 'verified')
+  if (!enrolled) return false
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'))
+    return payload.aal !== 'aal2'
+  } catch {
+    return true
+  }
+}
+
 async function requireAuth(req, res, next) {
   const token = extractBearerToken(req.headers.authorization)
   if (!token) {
@@ -82,6 +99,9 @@ async function requireAuth(req, res, next) {
       console.warn(`[requireAuth] auth.getUser rejected the token: ${error?.message || 'no user returned'}`)
       return res.status(401).json({ error: 'Invalid or expired session — please sign in again.' })
     }
+    if (needsSecondFactor(data.user, token)) {
+      return res.status(401).json({ error: 'Enter your two-factor code to continue.' })
+    }
     req.user = data.user
     next()
   } catch (err) {
@@ -90,4 +110,4 @@ async function requireAuth(req, res, next) {
   }
 }
 
-module.exports = { requireAuth, extractBearerToken }
+module.exports = { requireAuth, extractBearerToken, needsSecondFactor }

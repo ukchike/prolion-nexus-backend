@@ -8,6 +8,7 @@
  * not merely denied a screen that shows it).
  */
 const { getAdminClient } = require('./supabaseAdmin')
+const { hasPermission } = require('./membership')
 
 class EntitlementError extends Error {
   constructor(message, { status = 402, upgradeMetric = null } = {}) {
@@ -19,7 +20,7 @@ class EntitlementError extends Error {
 }
 
 /** Confirms req.user is an ACTIVE member of companyId, returning their membership row. Throws 403 otherwise. */
-async function assertCompanyMembership(userId, companyId) {
+async function assertCompanyMembership(userId, companyId, { resource = null, level = 'view' } = {}) {
   if (!companyId || typeof companyId !== 'string') {
     throw new EntitlementError('A companyId is required.', { status: 400 })
   }
@@ -34,6 +35,9 @@ async function assertCompanyMembership(userId, companyId) {
   if (error) throw error
   if (!data) {
     throw new EntitlementError('You are not an active member of this company.', { status: 403 })
+  }
+  if (resource && !hasPermission(data, resource, level)) {
+    throw new EntitlementError('Your access to this company does not include that. Ask its owner to grant it under Settings → Team.', { status: 403 })
   }
   return data
 }

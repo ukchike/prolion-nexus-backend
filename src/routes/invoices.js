@@ -21,6 +21,8 @@
 const express = require('express')
 const { requireAuth } = require('../middleware/requireAuth')
 const { getAdminClient } = require('../lib/supabaseAdmin')
+const { hasPermission } = require('../lib/membership')
+const { emailLimiter } = require('../middleware/rateLimiters')
 const { sendEmail, EmailConfigError, EmailSendError } = require('../lib/emailProvider')
 
 const router = express.Router()
@@ -57,18 +59,19 @@ function buildHtml({ message, businessName, invoiceNumber }) {
   </div></body></html>`
 }
 
-async function getOwnMembership(supabaseAdmin, userId) {
-  const { data, error } = await supabaseAdmin
-    .from('company_members')
-    .select('company_id, role')
-    .eq('user_id', userId)
-    .eq('status', 'active')
-    .maybeSingle()
-  if (error) throw error
-  return data
+/** A file name a mail client can show safely: no path, no control characters. */
+function safePdfName(name, fallback) {
+  const base = String(name || '').replace(/[^\w .()-]+/g, '_').replace(/^[. ]+/, '').slice(0, 100)
+  if (!base) return fallback
+  return /\.pdf$/i.test(base) ? base : `${base}.pdf`
 }
 
-router.post('/invoices/:invoiceId/send', requireAuth, async (req, res) => {
+/** True only for base64 of a real PDF ("%PDF-" encodes to "JVBERi0"). */
+function isPdfBase64(value) {
+  return value.startsWith('JVBERi0') && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+}
+
+router.post('/invoices/:invoiceId/send', requireAuth, emailLimiter, async (req, res) => {
   const { invoiceId } = req.params
   const { to, subject, message, pdfBase64, fileName } = req.body || {}
 
@@ -84,14 +87,17 @@ router.post('/invoices/:invoiceId/send', requireAuth, async (req, res) => {
   if (pdfBase64.length > MAX_PDF_BASE64_CHARS) {
     return res.status(413).json({ error: 'That invoice PDF is too large to email.' })
   }
+  // This leaves from PRIXUM's own address, so it carries an invoice and
+  // nothing else: a real PDF, one recipient, a message of ordinary length.
+  if (!isPdfBase64(pdfBase64)) {
+    return res.status(400).json({ error: 'The attachment is not a valid PDF.' })
+  }
+  if (String(message || '').length > 5000 || String(subject).length > 200) {
+    return res.status(400).json({ error: 'The subject or message is too long.' })
+  }
 
   try {
     const supabaseAdmin = getAdminClient()
-    const membership = await getOwnMembership(supabaseAdmin, req.user.id)
-    if (!membership) {
-      return res.status(404).json({ error: 'No active company membership found for this account.' })
-    }
-
     const { data: invoice, error: invoiceError } = await supabaseAdmin
       .from('invoices')
       .select('id, company_id, invoice_number, status')
@@ -100,8 +106,18 @@ router.post('/invoices/:invoiceId/send', requireAuth, async (req, res) => {
     if (invoiceError) throw invoiceError
     // Same 404 for "no such invoice" and "not yours" — distinguishing them
     // would let a caller probe which invoice ids exist on other companies.
-    if (!invoice || invoice.company_id !== membership.company_id) {
+    // Membership is looked up for the INVOICE's company, so it is right for
+    // someone who belongs to several. Not-a-member and not-found read the same.
+    const { data: membership, error: memberError } = invoice
+      ? await supabaseAdmin.from('company_members').select('company_id, role, permissions')
+        .eq('company_id', invoice.company_id).eq('user_id', req.user.id).eq('status', 'active').maybeSingle()
+      : { data: null }
+    if (memberError) throw memberError
+    if (!membership) {
       return res.status(404).json({ error: 'Invoice not found.' })
+    }
+    if (!hasPermission(membership, 'sales.invoices', 'edit')) {
+      return res.status(403).json({ error: 'You do not have permission to send invoices for this company.' })
     }
 
     const { data: company } = await supabaseAdmin
@@ -113,13 +129,13 @@ router.post('/invoices/:invoiceId/send', requireAuth, async (req, res) => {
 
     await sendEmail({
       to: String(to).trim(),
-      subject: String(subject).trim(),
+      subject: String(subject).replace(/[\r\n]+/g, ' ').trim(),
       html: buildHtml({ message, businessName, invoiceNumber: invoice.invoice_number }),
       text: String(message || ''),
       // Replies go to the person who pressed Send, not to the sending domain.
       replyTo: req.user.email || undefined,
       attachments: [{
-        filename: fileName || `${invoice.invoice_number}.pdf`,
+        filename: safePdfName(fileName, safePdfName(invoice.invoice_number, 'invoice.pdf')),
         content: pdfBase64,
       }],
     })
@@ -150,3 +166,5 @@ router.post('/invoices/:invoiceId/send', requireAuth, async (req, res) => {
 })
 
 module.exports = router
+module.exports.safePdfName = safePdfName
+module.exports.isPdfBase64 = isPdfBase64
