@@ -7,6 +7,8 @@ const assistantRouter = require('./routes/assistant')
 const teamRouter = require('./routes/team')
 const invoicesRouter = require('./routes/invoices')
 const billingRouter = require('./routes/billing')
+const fxRouter = require('./routes/fx')
+const { refreshRatesIfDue } = require('./lib/fxRates')
 const { generalLimiter, deepHealthLimiter } = require('./middleware/rateLimiters')
 const { getProvider, probeProvider } = require('./lib/aiProvider')
 const { isEmailConfigured } = require('./lib/emailProvider')
@@ -134,6 +136,7 @@ app.use('/api', assistantRouter)
 app.use('/api', teamRouter)
 app.use('/api', invoicesRouter)
 app.use('/api', billingRouter)
+app.use('/api', fxRouter)
 
 app.use((req, res) => {
   res.status(404).json({ error: `No route for ${req.method} ${req.path}` })
@@ -160,4 +163,9 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`PRIXUM backend listening on http://localhost:${PORT}`)
   console.log(`Allowed CORS origins (raw): ${rawAllowedOrigins.join(', ') || '(none configured)'}`)
+  // Published exchange rates: on start, then every six hours while awake. The
+  // app also asks when its rates look old, which covers a sleeping instance.
+  const refresh = () => refreshRatesIfDue({ force: true }).catch((err) => console.error('[fx] refresh failed:', err.message))
+  refresh()
+  setInterval(refresh, 6 * 60 * 60 * 1000).unref()
 })
