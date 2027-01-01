@@ -33,7 +33,7 @@ async function parseStatement({ buffer, fileType, bankCode }) {
 
   if (fileType === 'csv') {
     const result = parseCSVBuffer(buffer)
-    return { ...result, parserUsed: 'csv', rawTextPreview: buffer.toString('utf-8').slice(0, 2000) }
+    return { ...result, parserUsed: 'csv', rawTextPreview: null }
   }
 
   if (fileType === 'excel') {

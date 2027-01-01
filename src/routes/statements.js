@@ -11,6 +11,7 @@ const UNVERIFIED_PARSERS = new Set(['gtb'])
 const { requireAuth } = require('../middleware/requireAuth')
 const { parseLimiter } = require('../middleware/rateLimiters')
 const { matchesClaimedType } = require('../lib/fileSignature')
+const { contentKind, StatementFileError } = require('../parsers/csvExcelParser')
 const { assertCompanyMembership, assertStatementUploadAllowed, EntitlementError } = require('../lib/entitlementService')
 
 const router = express.Router()
@@ -46,7 +47,14 @@ router.post('/parse-statement', requireAuth, parseLimiter, upload.single('file')
     // The filename/Content-Type above are both client-supplied and
     // trivially spoofable — this confirms the actual bytes match before
     // handing them to a parser library. See lib/fileSignature.js.
-    if (!matchesClaimedType(req.file.buffer, fileType)) {
+    // Spreadsheets are judged by contents alone: many banks' .xls downloads
+    // are really a web page or plain text, and are read as what they are.
+    const genuine = fileType === 'pdf'
+      ? matchesClaimedType(req.file.buffer, 'pdf')
+      : fileType === 'csv'
+        ? ['text', 'html'].includes(contentKind(req.file.buffer))
+        : contentKind(req.file.buffer) !== null
+    if (!genuine) {
       return res.status(400).json({
         error: `"${req.file.originalname}" doesn't look like a valid ${fileType.toUpperCase()} file — its content doesn't match its extension. Re-export the statement and try again.`,
       })
@@ -93,12 +101,15 @@ router.post('/parse-statement', requireAuth, parseLimiter, upload.single('file')
       unparsedCount: result.unparsedLines.length,
       transactions: result.transactions,
       unparsedLines: result.unparsedLines,
+      notes: result.notes || [],
+      problem: result.problem || null,
       rawTextPreview: result.rawTextPreview,
     })
   } catch (err) {
     if (err instanceof EntitlementError) {
       return res.status(err.status).json({ error: err.message, upgradeMetric: err.upgradeMetric })
     }
+    if (err instanceof StatementFileError) return res.status(400).json({ error: err.message })
     console.error('Parse error:', err)
     return res.status(500).json({ error: err.message || 'Failed to parse statement.' })
   }
