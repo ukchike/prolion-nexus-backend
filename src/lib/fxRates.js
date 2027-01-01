@@ -60,6 +60,50 @@ function parseCbn(data, since) {
   return [...byKey.values()]
 }
 
+// How far a currency's rate against the dollar may sit from its own median over
+// the surrounding days. The CFA franc is published with a lag, so it swings.
+const TOLERANCE = { XOF: 0.3, ZAR: 0.12 }
+const DEFAULT_TOLERANCE = 0.08
+const WINDOW_DAYS = 20
+const median = (list) => {
+  const a = [...list].sort((x, y) => x - y)
+  return a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2
+}
+const day = (date) => new Date(date).getTime() / 86400000
+
+/**
+ * Drops figures mistyped at source: the feed has shown the CFA franc at 1,958
+ * naira and the rand at 2,016. Compared through the dollar, so that a genuine
+ * devaluation, which moves every currency together, is never mistaken for one.
+ * The dollar itself is dropped only as a lone spike its neighbours contradict.
+ * A dropped day simply uses the last good rate before it.
+ */
+function screenRates(rows) {
+  const usdRows = rows.filter((r) => r.base_currency === 'USD').sort((a, b) => (a.rate_date < b.rate_date ? -1 : 1))
+  const usdBad = new Set()
+  usdRows.forEach((r, i) => {
+    const [p, n] = [usdRows[i - 1]?.rate, usdRows[i + 1]?.rate]
+    if (p && n && Math.abs(p / n - 1) < 0.2 && Math.abs(r.rate / p - 1) > 0.4 && Math.abs(r.rate / n - 1) > 0.4) usdBad.add(r)
+  })
+  const usd = new Map(usdRows.filter((r) => !usdBad.has(r)).map((r) => [r.rate_date, r.rate]))
+  const crosses = new Map()
+  for (const r of rows) {
+    if (r.base_currency === 'USD' || !usd.has(r.rate_date)) continue
+    if (!crosses.has(r.base_currency)) crosses.set(r.base_currency, [])
+    crosses.get(r.base_currency).push({ r, at: day(r.rate_date), cross: r.rate / usd.get(r.rate_date) })
+  }
+  const bad = new Set(usdBad)
+  for (const [code, list] of crosses) {
+    for (const x of list) {
+      const near = list.filter((y) => Math.abs(y.at - x.at) <= WINDOW_DAYS).map((y) => y.cross)
+      if (near.length >= 5 && Math.abs(x.cross / median(near) - 1) > (TOLERANCE[code] ?? DEFAULT_TOLERANCE)) bad.add(x.r)
+    }
+  }
+  // Nothing to check it against without a dollar rate for the day.
+  const good = rows.filter((r) => !bad.has(r) && (r.base_currency === 'USD' || usd.has(r.rate_date)))
+  return { good, dropped: rows.length - good.length }
+}
+
 function parseFrankfurter(data, source) {
   if (!Array.isArray(data)) throw new Error('Frankfurter did not return a list.')
   return data
@@ -114,17 +158,20 @@ async function latestStored(db, source) {
   return data?.[0]?.rate_date || null
 }
 
-// A week's overlap picks up a rate published late. Stored rates are kept.
+// Six weeks' overlap picks up a rate published late, and gives screenRates
+// enough days to judge a new figure against. Stored rates are kept.
 function sinceDate(latest) {
   if (!latest) return HISTORY_START
-  return new Date(new Date(latest).getTime() - 7 * 86400000).toISOString().slice(0, 10)
+  return new Date(new Date(latest).getTime() - 42 * 86400000).toISOString().slice(0, 10)
 }
 
 async function refreshRates() {
   const db = getAdminClient()
   const [latestCbn, latestRef] = [await latestStored(db, 'cbn'), await latestStored(db, 'reference')]
   const official = await fetchOfficial(sinceDate(latestCbn))
-  const rows = [...official.rows, ...await fetchReference(sinceDate(latestRef))]
+  const { good, dropped } = screenRates(official.rows)
+  if (dropped) console.warn(`[fx] ${dropped} official figures left out as mistyped at source`)
+  const rows = [...good, ...await fetchReference(sinceDate(latestRef))]
   for (let i = 0; i < rows.length; i += 1000) {
     const { error } = await db.from('public_fx_rates')
       .upsert(rows.slice(i, i + 1000), { onConflict: 'base_currency,quote_currency,rate_date', ignoreDuplicates: true })
@@ -150,4 +197,4 @@ function refreshRatesIfDue({ force = false } = {}) {
   return running
 }
 
-module.exports = { parseCbn, parseFrankfurter, sinceDate, refreshRatesIfDue, CBN_CURRENCIES, REFERENCE_CURRENCIES }
+module.exports = { parseCbn, parseFrankfurter, screenRates, sinceDate, refreshRatesIfDue, CBN_CURRENCIES, REFERENCE_CURRENCIES }
